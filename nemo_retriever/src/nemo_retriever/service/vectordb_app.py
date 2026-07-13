@@ -153,11 +153,16 @@ class VectorDBState:
             self._db.open_table(table_name)
             self._table_exists = True
             logger.info("Opened existing LanceDB table '%s' at %s", table_name, lancedb_uri)
-            if self.retrieval_mode == "hybrid":
-                with self._write_lock:
-                    self._ensure_hybrid_indexes()
         except Exception:
             logger.info("LanceDB table '%s' does not exist yet at %s", table_name, lancedb_uri)
+
+        # Build the FTS index for a pre-existing table when hybrid is configured.
+        # Kept outside the open-table probe above so a build failure fails fast
+        # at startup instead of being silently swallowed and leaving the service
+        # advertising hybrid while queries return HTTP 422.
+        if self._table_exists and self.retrieval_mode == "hybrid":
+            with self._write_lock:
+                self._ensure_hybrid_indexes()
 
     @property
     def embed_mode(self) -> str:
@@ -228,10 +233,7 @@ class VectorDBState:
         if self.retrieval_mode == "dense":
             return
 
-        try:
-            table = self._db.open_table(self.table_name)
-        except Exception:
-            return
+        table = self._db.open_table(self.table_name)
         caps = inspect_lancedb_table_object(table)
         if not caps.has_vector or caps.has_fts:
             return
