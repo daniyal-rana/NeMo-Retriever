@@ -223,19 +223,33 @@ class VectorDBState:
             raise ValueError("Sparse retrieval is not supported by the VectorDB service. Use dense, hybrid, or auto.")
         return mode
 
-    def _ensure_hybrid_indexes(self) -> None:
-        """Build FTS indexes when hybrid retrieval is configured or auto-selected.
+    def _ensure_hybrid_indexes(self, *, refresh_after_append: bool = False) -> None:
+        """Build (or refresh) the FTS index for hybrid/auto retrieval.
 
         Must be called while holding ``_write_lock``. This does not gate on
         ``self._table_exists`` so it can run against a freshly created table
         before that flag is published to concurrent readers.
+
+        LanceDB does not add appended rows to an existing FTS index
+        automatically, so ``refresh_after_append=True`` rebuilds the FTS index
+        over the full table to keep the BM25/FTS search space in sync with the
+        vector search space. Only the FTS index is rebuilt on refresh: the
+        vector index is left intact because LanceDB flat-searches unindexed
+        vectors, so vector recall stays correct without an expensive retrain on
+        every append batch.
         """
         if self.retrieval_mode == "dense":
             return
 
         table = self._db.open_table(self.table_name)
         caps = inspect_lancedb_table_object(table)
-        if not caps.has_vector or caps.has_fts:
+        if not caps.has_vector:
+            return
+
+        if caps.has_fts:
+            if not refresh_after_append:
+                return
+            self._rebuild_fts_index(table)
             return
 
         from nemo_retriever.common.vdb.lancedb import LanceDB
@@ -244,6 +258,21 @@ class VectorDBState:
         vdb.write_to_index(records=None, table=table, hybrid=True)
         logger.info(
             "Built FTS index on LanceDB table '%s' at %s for hybrid retrieval",
+            self.table_name,
+            self.lancedb_uri,
+        )
+
+    def _rebuild_fts_index(self, table: Any) -> None:
+        """Rebuild the FTS index over the full table (covers appended rows)."""
+        from datetime import timedelta
+
+        table.create_fts_index("text", language="English", replace=True)
+        for index_stub in table.list_indices():
+            name = index_stub.name.lower()
+            if "text" in name or "fts" in name:
+                table.wait_for_index([index_stub.name], timeout=timedelta(seconds=600))
+        logger.info(
+            "Rebuilt FTS index on LanceDB table '%s' at %s after append",
             self.table_name,
             self.lancedb_uri,
         )
@@ -287,7 +316,7 @@ class VectorDBState:
             else:
                 table = self._db.open_table(self.table_name)
                 table.add(rows)
-                self._ensure_hybrid_indexes()
+                self._ensure_hybrid_indexes(refresh_after_append=True)
                 logger.info("Appended %d rows to table '%s'", len(rows), self.table_name)
 
         return len(rows)

@@ -51,6 +51,30 @@ def test_write_rows_builds_fts_index_for_hybrid_mode(tmp_path) -> None:
 
 
 @pytest.mark.integration
+def test_appended_rows_are_added_to_fts_index_in_hybrid_mode(tmp_path) -> None:
+    state = VectorDBState(
+        lancedb_uri=str(tmp_path),
+        table_name="nemo_retriever",
+        embed_endpoint="http://embed.example/v1/embeddings",
+        embed_model="nvidia/llama-nemotron-embed-vl-1b-v2",
+        embed_api_key="",
+        retrieval_mode="hybrid",
+    )
+    assert state.write_rows([_ROW]) == 1
+
+    appended = dict(_ROW)
+    appended["vector"] = [0.0, 1.0, 0.0, 0.0]
+    appended["text"] = "Zephyr quarterly guidance mentions unicorn synergy."
+    assert state.write_rows([appended]) == 1
+
+    # The appended row must be discoverable through the FTS index; if the index
+    # were not refreshed after the append, this lexical search returns nothing.
+    table = state._db.open_table("nemo_retriever")
+    hits = table.search("unicorn", query_type="fts", fts_columns="text").limit(5).to_list()
+    assert any("unicorn synergy" in hit["text"] for hit in hits)
+
+
+@pytest.mark.integration
 def test_write_rows_dense_mode_skips_fts_index(tmp_path) -> None:
     state = VectorDBState(
         lancedb_uri=str(tmp_path),
